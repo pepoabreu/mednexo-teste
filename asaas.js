@@ -78,8 +78,12 @@ module.exports = function (pool, { need, uuid }, env = process.env) {
     let r;
     try { r = await fetch(BASE + caminho, { method: metodo, headers: { access_token: chave, 'Content-Type': 'application/json', 'User-Agent': 'MedNexo/1.0' }, body: corpo ? JSON.stringify(corpo) : undefined, signal: AbortSignal.timeout(30000) }); }
     catch (e) { throw err('Não foi possível falar com o Asaas agora. Tente de novo em instantes.', 502); }
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) { const d = (j.errors || []).map(x => x.description).filter(Boolean).join(' '); console.error('asaas', metodo, caminho, r.status, d); throw err(d ? 'Asaas: ' + d : `Asaas recusou a operação (${r.status}).`, r.status === 401 ? 502 : 422); }
+    const txt = await r.text().catch(() => ''); let j = {}; try { j = JSON.parse(txt); } catch {}
+    if (!r.ok) { const d = (j.errors || []).map(x => x.description).filter(Boolean).join(' ') || j.message || '';
+      console.error('asaas', metodo, caminho, r.status, d || txt.slice(0, 300));
+      if (!d && r.status === 403 && caminho.startsWith('/accounts')) throw err('O Asaas ainda não liberou a criação de contas de recebimento (subcontas) para a conta principal do MedNexo. Isso é liberado pelo Asaas; avise o administrador da plataforma.', 422);
+      if (!d && r.status === 403) throw err('O Asaas bloqueou esta operação para a chave de API da plataforma (permissão ou IP não autorizado). Avise o administrador da plataforma.', 422);
+      throw err(d ? 'Asaas: ' + d : `Asaas recusou a operação (${r.status}).`, r.status === 401 ? 502 : 422); }
     return j;
   }
   let carteira = env.ASAAS_WALLET_ID || null;
