@@ -116,9 +116,32 @@ const routes = {
   'GET /api/pacientes': async (s, c, q) => (await c.query(`SELECT id, codigo, nome_completo, data_nascimento, alergias_status,
       (SELECT count(*)::int FROM mednexo.vw_paciente_episodios e WHERE e.paciente_id = p.id) AS episodios
      FROM mednexo.paciente p WHERE ($1 = '' OR nome_normalizado LIKE '%' || mednexo.f_norm($1) || '%' OR codigo ILIKE $1 || '%') ORDER BY nome_completo LIMIT 50`, [(q.q || '').slice(0, 80)])).rows,
-  'POST /api/pacientes': async (s, c, q, b, ctx) => (await c.query(`INSERT INTO mednexo.paciente (organizacao_id, nome_completo, nome_mae, cpf, data_nascimento, sexo_registrado)
-     VALUES ($1, $2, $3, NULLIF($4,''), $5::date, COALESCE(NULLIF($6,''),'nao_informado')::mednexo.sexo_registrado) RETURNING id, codigo`,
-     [ctx.org, need(b.nome_completo, 'nome obrigatório'), b.nome_mae || null, (b.cpf || '').replace(/\D/g, ''), need(b.data_nascimento, 'nascimento obrigatório'), b.sexo || ''])).rows[0],
+  'POST /api/pacientes': async (s, c, q, b, ctx) => {
+    const t = (v, n = 200) => { const x = String(v ?? '').trim(); return x ? x.slice(0, n) : null; }, d = v => { const x = String(v ?? '').replace(/\D/g, ''); return x || null; };
+    const cns = d(b.cns); if (cns && cns.length !== 15) throw Object.assign(new Error('O CNS (cartão SUS) deve ter 15 dígitos.'), { http: 422 });
+    const cep = d(b.cep); if (cep && cep.length !== 8) throw Object.assign(new Error('CEP deve ter 8 dígitos.'), { http: 422 });
+    const uf = t(b.uf, 2); return (await c.query(`INSERT INTO mednexo.paciente (organizacao_id, nome_completo, nome_mae, cpf, data_nascimento, sexo_registrado, nome_social, rg, rg_orgao_emissor, cns, telefone_principal, email, cep, logradouro, numero_endereco, complemento, bairro, municipio, uf)
+     VALUES ($1, $2, $3, NULLIF($4,''), $5::date, COALESCE(NULLIF($6,''),'nao_informado')::mednexo.sexo_registrado, $7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING id, codigo`,
+     [ctx.org, need(b.nome_completo, 'nome obrigatório'), b.nome_mae || null, (b.cpf || '').replace(/\D/g, ''), need(b.data_nascimento, 'nascimento obrigatório'), b.sexo || '',
+      t(b.nome_social), t(b.rg, 30), t(b.rg_orgao_emissor, 20), cns, t(b.telefone, 30), t(b.email, 160), cep, t(b.logradouro), t(b.numero_endereco, 20), t(b.complemento, 100), t(b.bairro, 100), t(b.municipio, 100), uf ? uf.toUpperCase() : null])).rows[0];
+  },
+  // convênio / particular / SUS do paciente; a operadora é criada no catálogo da organização se ainda não existir
+  'POST /api/pacientes/convenio': async (s, c, q, b, ctx) => {
+    const cob = ['convenio', 'particular', 'sus'].includes(b.cobertura) ? b.cobertura : null; if (!cob) throw Object.assign(new Error('Informe convênio, particular ou SUS.'), { http: 422 });
+    let op = null;
+    if (cob === 'convenio') {
+      const nome = need(b.operadora, 'Informe o nome do convênio.').slice(0, 120); need(b.numero_carteirinha, 'Informe o número da carteirinha do convênio.');
+      // catálogo de operadoras: gravado com o contexto do usuário (auditoria), sem exigir permissão de gestão de hospitais
+      op = await pool.tx(async c2 => {
+        await c2.query(`SELECT set_config('app.organizacao_id',$1,true), set_config('app.usuario_id',$2,true), set_config('app.ip',$3,true), set_config('app.user_agent',$4,true), set_config('app.request_id',$5,true)`, [ctx.org, ctx.uid, ctx.ip || '', (ctx.ua || '').slice(0, 200), ctx.rid || '']);
+        return (await c2.query(`SELECT id FROM mednexo.operadora WHERE organizacao_id = $1 AND lower(nome) = lower($2)`, [ctx.org, nome])).rows[0]
+          || (await c2.query(`INSERT INTO mednexo.operadora (organizacao_id, nome) VALUES ($1,$2) ON CONFLICT (organizacao_id, nome) DO UPDATE SET nome = EXCLUDED.nome RETURNING id`, [ctx.org, nome])).rows[0];
+      });
+    }
+    const val = /^\d{4}-\d{2}-\d{2}$/.test(b.validade || '') ? b.validade : null;
+    return (await c.query(`INSERT INTO mednexo.paciente_convenio (organizacao_id, paciente_id, cobertura, operadora_id, plano, numero_carteirinha, validade, titular_nome) VALUES ($1,$2,$3::mednexo.tipo_cobertura,$4,$5,$6,$7,$8) RETURNING id`,
+      [ctx.org, uuid(b.paciente_id), cob, op && op.id, b.plano ? String(b.plano).slice(0, 120) : null, b.numero_carteirinha ? String(b.numero_carteirinha).slice(0, 40) : null, val, b.titular_nome ? String(b.titular_nome).slice(0, 160) : null])).rows[0];
+  },
   'POST /api/pacientes/alergias': async (s, c, q, b) => { await c.query(`UPDATE mednexo.paciente SET alergias_status = $2::mednexo.alergias_status WHERE id = $1`, [uuid(b.paciente_id), need(b.status, 'status obrigatório')]); return { ok: true }; },
   'GET /api/paciente': async (s, c, q) => ({ episodios: (await c.query('SELECT * FROM mednexo.vw_paciente_episodios WHERE paciente_id = $1', [uuid(q.id)])).rows,
      linha: (await c.query('SELECT * FROM mednexo.vw_linha_do_tempo WHERE paciente_id = $1 ORDER BY ocorrido_em DESC LIMIT 100', [q.id])).rows }),
@@ -126,8 +149,8 @@ const routes = {
   'POST /api/internacoes': async (s, c, q, b, ctx) => {
     const prof = (await c.query('SELECT id FROM mednexo.profissional WHERE usuario_id = $1', [ctx.uid])).rows[0];
     if (!prof) throw Object.assign(new Error('Somente médicos com cadastro profissional (CRM) admitem pacientes.'), { http: 403 });
-    const i = (await c.query(`INSERT INTO mednexo.internacao (organizacao_id, paciente_id, hospital_id, modalidade, profissional_responsavel_id, data_admissao)
-      VALUES ($1,$2,$3,$4::mednexo.modalidade_internacao,$5, now()) RETURNING id, codigo`, [ctx.org, uuid(b.paciente_id), uuid(b.hospital_id), need(b.modalidade, 'modalidade obrigatória'), prof.id])).rows[0];
+    const i = (await c.query(`INSERT INTO mednexo.internacao (organizacao_id, paciente_id, hospital_id, modalidade, profissional_responsavel_id, data_admissao, paciente_convenio_id, numero_atendimento_hospital)
+      VALUES ($1,$2,$3,$4::mednexo.modalidade_internacao,$5, now(), $6, $7) RETURNING id, codigo`, [ctx.org, uuid(b.paciente_id), uuid(b.hospital_id), need(b.modalidade, 'modalidade obrigatória'), prof.id, b.paciente_convenio_id ? uuid(b.paciente_convenio_id) : null, b.numero_atendimento ? String(b.numero_atendimento).trim().slice(0, 60) || null : null])).rows[0];
     await c.query('INSERT INTO mednexo.internacao_clinico (internacao_id, organizacao_id, motivo_internacao) VALUES ($1,$2,$3)', [i.id, ctx.org, need(b.motivo, 'motivo da internação obrigatório')]);
     if (b.leito_id) await c.query(`INSERT INTO mednexo.internacao_movimentacao (organizacao_id, internacao_id, hospital_id, leito_id, tipo, inicio) VALUES ($1,$2,$3,$4,'admissao', now())`, [ctx.org, i.id, b.hospital_id, uuid(b.leito_id)]);
     return i;

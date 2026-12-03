@@ -229,5 +229,63 @@ Formato (markdown simples, títulos em negrito, frases curtas):
     return { id: r.id, criado_em: r.criado_em, modelo: modelo(), resposta, fontes: { registros: pr.origem.length, exames: exs.length, anexos } };
   };
   R['GET /api/ia/resumos'] = async (s, c, q) => (await c.query(`SELECT i.id, i.criado_em, i.modelo, i.resposta, i.resultado, i.revisado_em, u.nome_completo AS solicitante FROM mednexo.ia_interacao i JOIN mednexo.usuario u ON u.id = i.usuario_id WHERE i.internacao_id = $1 AND i.finalidade = 'resumo_clinico' ORDER BY i.criado_em DESC LIMIT 20`, [uuid(q.internacao_id)])).rows;
+
+  // ---- leitura de pulseira / documentos por foto (cadastro do paciente). A imagem NÃO é guardada: só os dados que o médico confirmar.
+  const LEITURA_SISTEMA = `Você lê fotos de pulseiras de identificação hospitalar e de documentos brasileiros (RG, CNH, CPF, cartão SUS, carteirinha de convênio, guia ou ficha de internação) para preencher o cadastro de um paciente num prontuário eletrônico.
+Regras:
+- Transcreva SOMENTE o que está escrito e legível nas imagens. Nunca deduza, complete ou invente. Se um campo não aparece ou está ilegível, use null.
+- Junte as informações de todas as imagens (são do mesmo paciente). Se houver conflito entre documentos, prefira o documento oficial (RG/CNH/CPF) para nome, nascimento e filiação, e explique o conflito em "observacoes".
+- Datas no formato AAAA-MM-DD. Datas com 2 dígitos de ano: só converta se não houver ambiguidade; senão null.
+- CPF, CNS, CEP e carteirinha: apenas dígitos/caracteres do documento, sem pontuação para CPF, CNS e CEP.
+- "cobertura": "convenio" se houver nome de operadora/plano de saúde ou carteirinha; "particular" se estiver escrito particular; "sus" se houver menção a SUS/cartão SUS como forma de atendimento; senão null.
+- Em "confianca" liste os campos que você leu com dúvida (letra pequena, reflexo, cortado), para o médico conferir.
+- Responda chamando a ferramenta registrar_dados.`;
+  const PROPS = { tipo_documentos: { type: 'array', items: { type: 'string' }, description: 'ex.: pulseira, RG, CNH, carteirinha de convênio' },
+    nome_completo: { type: ['string', 'null'] }, nome_social: { type: ['string', 'null'] }, cpf: { type: ['string', 'null'] }, rg: { type: ['string', 'null'] }, rg_orgao_emissor: { type: ['string', 'null'] },
+    cns: { type: ['string', 'null'], description: 'Cartão Nacional de Saúde, 15 dígitos' }, data_nascimento: { type: ['string', 'null'] }, sexo: { type: ['string', 'null'], enum: ['masculino', 'feminino', 'nao_informado', null] },
+    nome_mae: { type: ['string', 'null'] }, nome_pai: { type: ['string', 'null'] }, telefone: { type: ['string', 'null'] },
+    cep: { type: ['string', 'null'] }, logradouro: { type: ['string', 'null'] }, numero_endereco: { type: ['string', 'null'] }, complemento: { type: ['string', 'null'] }, bairro: { type: ['string', 'null'] }, municipio: { type: ['string', 'null'] }, uf: { type: ['string', 'null'] },
+    hospital: { type: ['string', 'null'], description: 'nome do hospital/clínica impresso na pulseira ou guia' }, numero_atendimento: { type: ['string', 'null'], description: 'nº de atendimento, prontuário ou registro do hospital' },
+    data_internacao: { type: ['string', 'null'] }, leito: { type: ['string', 'null'] }, alergias: { type: ['string', 'null'], description: 'somente se impresso (ex.: pulseira de alergia)' },
+    cobertura: { type: ['string', 'null'], enum: ['convenio', 'particular', 'sus', null] }, convenio: { type: ['string', 'null'] }, plano: { type: ['string', 'null'] }, numero_carteirinha: { type: ['string', 'null'] }, validade_carteirinha: { type: ['string', 'null'] }, titular: { type: ['string', 'null'] },
+    confianca: { type: 'array', items: { type: 'string' }, description: 'campos lidos com dúvida' }, observacoes: { type: ['string', 'null'] } };
+  const cpfOk = c => { if (!/^\d{11}$/.test(c) || /^(\d)\1{10}$/.test(c)) return false; for (const t of [9, 10]) { let s = 0; for (let i = 0; i < t; i++) s += +c[i] * (t + 1 - i); if ((s * 10) % 11 % 10 !== +c[t]) return false; } return true; };
+  const dataOk = v => /^\d{4}-\d{2}-\d{2}$/.test(v || '') && !isNaN(new Date(v)) ? v : null;
+  const MAGIC = { 'image/jpeg': b => b[0] === 0xff && b[1] === 0xd8, 'image/png': b => b[0] === 0x89 && b[1] === 0x50, 'image/webp': b => b.subarray(8, 12).toString() === 'WEBP' };
+  R['POST /api/ia/ler-documento'] = async (s, c, q, b, ctx) => {
+    if (b.confirmou_envio !== true) throw err('Confirme o envio das fotos ao provedor de IA para a leitura.');
+    const cf = await config(ctx); if (!cf) throw err('A IA ainda não foi habilitada nesta organização: o médico administrador precisa aceitar o termo de uso (aba Exames → Configurar IA).', 403);
+    if (!key()) throw err('Leitura por foto indisponível: a chave da IA ainda não foi configurada no servidor.', 503);
+    const imgs = Array.isArray(b.imagens) ? b.imagens.slice(0, 4) : []; if (!imgs.length) throw err('Envie ao menos uma foto.');
+    const partes = [];
+    for (const [i, im] of imgs.entries()) {
+      const mime = String(im.mime || '').toLowerCase(); if (!MAGIC[mime]) throw err('Envie as fotos em JPG, PNG ou WEBP.', 415);
+      const buf = Buffer.from(String(im.base64 || ''), 'base64'); if (!buf.length || buf.length > 5e6) throw err('Cada foto deve ter até 5 MB.', 413);
+      if (!MAGIC[mime](buf)) throw err(`A foto ${i + 1} não é uma imagem válida.`, 415);
+      partes.push({ type: 'image', source: { type: 'base64', media_type: mime, data: buf.toString('base64') } });
+    }
+    partes.push({ type: 'text', text: `Leia ${imgs.length > 1 ? 'as ' + imgs.length + ' imagens' : 'a imagem'} e registre os dados do paciente.` });
+    let r;
+    try { r = await fetch(base() + '/v1/messages', { method: 'POST', signal: AbortSignal.timeout(90000), headers: { 'content-type': 'application/json', 'x-api-key': key(), 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({ model: modelo(), max_tokens: 2000, system: LEITURA_SISTEMA, tools: [{ name: 'registrar_dados', description: 'Registra os dados lidos das imagens', input_schema: { type: 'object', properties: PROPS, required: ['nome_completo', 'confianca'] } }],
+        tool_choice: { type: 'tool', name: 'registrar_dados' }, messages: [{ role: 'user', content: partes }] }) }); }
+    catch (e) { throw err('Não foi possível falar com o provedor de IA agora. Tente novamente.', 502); }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { console.log('ia leitura: erro provedor', r.status, JSON.stringify(j).slice(0, 300)); throw err(r.status === 401 ? 'Chave da IA inválida no servidor.' : r.status === 429 ? 'Limite de uso da IA atingido; tente mais tarde.' : 'O provedor de IA recusou a leitura.', 502); }
+    const tu = (j.content || []).find(x => x.type === 'tool_use'); if (!tu || !tu.input) throw err('A IA não conseguiu ler as fotos. Tente fotos mais nítidas, de perto e sem reflexo.', 422);
+    const d = {}; for (const k of Object.keys(PROPS)) { let v = tu.input[k]; if (typeof v === 'string') { v = v.trim(); if (!v) v = null; } d[k] = v === undefined ? null : v; }
+    const avisos = [];
+    const so = v => v ? String(v).replace(/\D/g, '') : null;
+    d.cpf = so(d.cpf); if (d.cpf && !cpfOk(d.cpf)) { avisos.push('O CPF lido não é válido (dígitos verificadores): confira e corrija.'); d.cpf_invalido = true; }
+    d.cns = so(d.cns); if (d.cns && d.cns.length !== 15) { avisos.push('O CNS lido não tem 15 dígitos: confira.'); }
+    d.cep = so(d.cep); if (d.cep && d.cep.length !== 8) d.cep = null;
+    for (const k of ['data_nascimento', 'data_internacao', 'validade_carteirinha']) { const v = dataOk(d[k]); if (d[k] && !v) avisos.push(`Data ilegível ou inválida em ${k.replace(/_/g, ' ')}: preencha manualmente.`); d[k] = v; }
+    if (d.data_nascimento && new Date(d.data_nascimento) > new Date()) { avisos.push('A data de nascimento lida está no futuro: confira.'); d.data_nascimento = null; }
+    if (d.uf) d.uf = String(d.uf).toUpperCase().slice(0, 2);
+    if (!Array.isArray(d.confianca)) d.confianca = []; if (!Array.isArray(d.tipo_documentos)) d.tipo_documentos = [];
+    const preenchidos = Object.keys(PROPS).filter(k => !['confianca', 'observacoes', 'tipo_documentos'].includes(k) && d[k] != null);
+    await c.query(`SELECT mednexo.auditar_acesso('leitura_documento_ia','documento',NULL,NULL,NULL,$1::jsonb)`, [JSON.stringify({ fotos: imgs.length, documentos: d.tipo_documentos, campos: preenchidos, modelo: modelo(), referencia_termo: cf.referencia })]);
+    return { dados: d, avisos, campos_preenchidos: preenchidos.length };
+  };
   return { routes: R, migrar: () => pool.raw(MIGRACAO) };
 };
