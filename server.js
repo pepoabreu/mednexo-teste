@@ -23,6 +23,7 @@ const ctxReq = (req, org, uid) => ({ org, uid, ip: ipReq(req), ua: req.headers['
 // ---- links temporários assinados para arquivos (10 min, uso único, presos ao usuário que gerou; auditados na emissão e no uso)
 const LINK_K = crypto.createHash('sha256').update('links|' + (process.env.LINK_SEGREDO || process.env.ASAAS_CRIPTO || crypto.randomBytes(32).toString('hex'))).digest();
 const linksUsados = new Map();
+const CEPS = new Map();
 const b64u = b => Buffer.from(b).toString('base64url');
 function assinaLink(dados) { const p = b64u(JSON.stringify(dados)); return p + '.' + crypto.createHmac('sha256', LINK_K).update(p).digest('base64url'); }
 function confereLink(t) { const [p, sig] = String(t || '').split('.'); if (!p || !sig) return null; const ok = crypto.createHmac('sha256', LINK_K).update(p).digest();
@@ -85,6 +86,18 @@ const docs = require('./documentos')(pool, { need, uuid }, clin);
 const ia = require('./ia')(pool, { need, uuid }, clin);
 const hosp = require('./hospitais')(pool, { need, uuid });
 const routes = {
+  // consulta de CEP (ViaCEP, com BrasilAPI de reserva) para preencher endereço; cache em memória
+  'GET /api/cep': async (s, c, q) => {
+    const cep = String(q.c || '').replace(/\D/g, ''); if (cep.length !== 8) throw Object.assign(new Error('CEP deve ter 8 dígitos.'), { http: 422 });
+    if (CEPS.has(cep)) return CEPS.get(cep);
+    const busca = async (u, conv) => { const r = await fetch(u, { signal: AbortSignal.timeout(5000), headers: { 'User-Agent': 'MedNexo' } }); if (!r.ok) return r.status === 404 || r.status === 400 ? null : undefined; const j = await r.json(); return conv(j); };
+    let v;
+    try { v = await busca(`https://viacep.com.br/ws/${cep}/json/`, j => j.erro ? null : { cep, logradouro: j.logradouro || '', bairro: j.bairro || '', cidade: j.localidade || '', uf: j.uf || '' }); } catch { v = undefined; }
+    if (v === undefined) try { v = await busca(`https://brasilapi.com.br/api/cep/v1/${cep}`, j => ({ cep, logradouro: j.street || '', bairro: j.neighborhood || '', cidade: j.city || '', uf: j.state || '' })); } catch { v = undefined; }
+    if (v === undefined) throw Object.assign(new Error('Não foi possível consultar o CEP agora. Preencha o endereço manualmente.'), { http: 503 });
+    if (v === null) throw Object.assign(new Error('CEP não encontrado. Confira os números ou preencha o endereço manualmente.'), { http: 404 });
+    if (CEPS.size > 5000) CEPS.clear(); CEPS.set(cep, v); return v;
+  },
   'POST /api/arquivo/link': async (s, c, q, b, ctx) => {
     const a = (await c.query('SELECT id, paciente_id, internacao_id, nome_original FROM mednexo.arquivo WHERE id = $1', [uuid(b.id)])).rows[0];
     if (!a) throw Object.assign(new Error('Arquivo não encontrado ou sem permissão.'), { http: 404 });
